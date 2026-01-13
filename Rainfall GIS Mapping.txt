@@ -1,0 +1,168 @@
+import os, glob, re, warnings
+import numpy as np
+import pandas as pd
+import xarray as xr
+import rioxarray as rxr
+import geopandas as gpd
+from tqdm import tqdm
+
+# =============================================================================
+# 1) USER SETTINGS / FILE PATHS
+#    Set where the rainfall TIFFs live, where the Madagascar polygon is,
+#    what years to analyse, and where your segment points CSV is.
+# =============================================================================
+BASE = r"C:\Users\aw432\OneDrive\Documents\Finaly year of uni\Dissertation\Research\rainfall data"
+FOLDERS = [
+    os.path.join(BASE, "2000-2009"),
+    os.path.join(BASE, "2010-2019"),
+    os.path.join(BASE, "2020-2024"),
+]
+
+MADAGASCAR_POLY = r"C:\Users\aw432\OneDrive\Documents\Finaly year of uni\Dissertation\Research\Madagascar_Polygon.gpkg"
+YEAR_START, YEAR_END = 2004, 2024
+
+# =============================================================================
+# 2) RAINFALL CATEGORIES (mm)
+#    These define the rainfall bands you want probabilities for.
+#    Each category is treated as a non-overlapping range.
+# =============================================================================
+CATEGORIES = [
+    ("very_low",   None,  50.0),   # X < 50
+    ("low",        50.0,  80.0),   # 50 <= X < 80
+    ("medium",     80.0, 160.0),   # 80 <= X < 160
+    ("high",      160.0, 200.0),   # 160 <= X < 200
+    ("very_high", 200.0,  None),   # X >= 200
+]
+
+# =============================================================================
+# 3) OUTPUT FILE NAMING
+#    These helper functions create consistent output filenames for:
+#    - probability rasters (GeoTIFF)
+#    - extracted point probabilities (CSV)
+# =============================================================================
+def tif_outpath(cat):
+    return os.path.join(BASE, f"_monthly_prob_16d_{cat}_{YEAR_START}-{YEAR_END}.tif")
+
+def csv_outpath(cat):
+    return os.path.join(BASE, f"segment_probs_extracted_16d_{cat}_{YEAR_START}-{YEAR_END}.csv")
+
+# =============================================================================
+# 4) POINT EXTRACTION SETTINGS
+#    A CSV of points (segments) is read and each output raster is sampled at those points.
+# =============================================================================
+SEGMENT_CSV = r"C:\Users\aw432\segment_landslide_probabilities.csv"  # points with lon/lat columns
+SAMPLING_METHOD = "nearest"  # "nearest" (fast) or "linear" (bilinear interpolation)
+
+# =============================================================================
+# 5) FILE DISCOVERY: FIND MONTHLY RAINFALL TIFFS
+#    Scans folders and builds a table of files matching: prec_YYYY-MM.tif
+# =============================================================================
+def list_monthlies(folders):
+    rx = re.compile(r".*prec_(\d{4})-(\d{2})\.tif$", re.IGNORECASE)
+    rows = []
+    for fol in folders:
+        for p in glob.glob(os.path.join(fol, "*.tif")):
+            m = rx.match(p.replace("\\", "/"))
+            if m:
+                y, mth = int(m.group(1)), int(m.group(2))
+                rows.append((p, y, mth))
+    df = pd.DataFrame(rows, columns=["path", "year", "month"])
+    df = df[(df.year >= YEAR_START) & (df.year <= YEAR_END)]
+    return df.sort_values(["year", "month"]).reset_index(drop=True)
+
+# =============================================================================
+# 6) LOAD MADAGASCAR POLYGON
+#    Reads the polygon file, filters to Madagascar if needed, converts to WGS84,
+#    and dissolves into a single geometry for clipping.
+# =============================================================================
+def load_poly(path):
+    gdf = gpd.read_file(path)
+    for col in ["ADMIN", "NAME", "NAME_0", "NAME_EN"]:
+        if col in gdf.columns:
+            sel = gdf[col].str.contains("Madagascar", case=False, na=False)
+            if sel.any():
+                gdf = gdf[sel]
+                break
+    gdf = gdf.to_crs(4326).dissolve()
+    return gdf
+
+# =============================================================================
+# 7) CLIP EACH RASTER TO MADAGASCAR
+#    Opens a rainfall TIFF and clips it so only Madagascar is kept.
+# =============================================================================
+def clip_raster(path, poly_gdf):
+    da = rxr.open_rasterio(path)  # (band, y, x)
+    if da.rio.crs is None:
+        da = da.rio.write_crs(4326, inplace=True)
+    da = da.squeeze(drop=True)  # drop single band
+    clipped = da.rio.clip(poly_gdf.geometry.values, poly_gdf.crs, drop=True)
+    return clipped  # (y, x)
+
+# =============================================================================
+# 8) POINT EXTRACTION HELPERS
+#    Detect lon/lat columns in a CSV, then sample a raster at those point locations.
+# =============================================================================
+def _detect_lat_lon_columns(df: pd.DataFrame):
+    candidates_lon = ["probability_landslide_lon", "lon", "longitude", "long", "lng", "x"]
+    candidates_lat = ["probability_landslide_lat", "lat", "latitude", "y"]
+
+    def _find(cols, candidates):
+        lower_map = {c.lower(): c for c in cols}
+        for cand in candidates:
+            if cand in cols:
+                return cand
+            if cand.lower() in lower_map:
+                return lower_map[cand.lower()]
+        return None
+
+    lon_col = _find(df.columns, candidates_lon)
+    lat_col = _find(df.columns, candidates_lat)
+    if lon_col is None or lat_col is None:
+        raise ValueError(
+            "Could not find longitude/latitude columns in the points CSV. "
+            "Expected one of lon/longitude/long/lng/x and lat/latitude/y, "
+            "or probability_landslide_lon/probability_landslide_lat."
+        )
+    return lon_col, lat_col
+
+def extract_probs_to_csv(raster_path: str, in_points_csv: str, out_csv: str, method: str = "nearest"):
+    """
+    Reads lon/lat points from CSV, samples the raster probability at each point,
+    and writes a CSV with an added 'prob_16d' column.
+    """
+    if not os.path.exists(in_points_csv):
+        print(f"NOTE: Points CSV not found, skipping extraction: {in_points_csv}")
+        return
+
+    pts = pd.read_csv(in_points_csv)
+    lon_col, lat_col = _detect_lat_lon_columns(pts)
+
+    da = rxr.open_rasterio(raster_path).squeeze(drop=True)  # (y, x)
+    if da.rio.crs is None:
+        da = da.rio.write_crs(4326, inplace=True)
+
+    # Make sure raster uses x/y coordinate names so interpolation works cleanly
+    if "x" not in da.coords or "y" not in da.coords:
+        rename_map = {}
+        if "lon" in da.coords: rename_map["lon"] = "x"
+        if "lat" in da.coords: rename_map["lat"] = "y"
+        if rename_map:
+            da = da.rename(rename_map)
+
+    xs = xr.DataArray(pts[lon_col].values, dims="points")
+    ys = xr.DataArray(pts[lat_col].values, dims="points")
+
+    if method not in {"nearest", "linear"}:
+        raise ValueError("method must be 'nearest' or 'linear'")
+
+    sampled = da.interp(x=xs, y=ys, method=("nearest" if method == "nearest" else "linear"))
+    pts["prob_16d"] = sampled.values.astype("float32")
+
+    pts.to_csv(out_csv, index=False)
+    print(f"Wrote: {out_csv}")
+
+# =============================================================================
+# 9) MAIN WORKFLOW
+#    Overall steps:
+#    1) Find monthly rainfall TIFFs for the
+
